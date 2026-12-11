@@ -344,6 +344,13 @@ class CoreAgent:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _is_context_overflow(exc: Exception) -> bool:
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        return any(m in msg for m in ("exceeds the context window", "context window", "context length",
+                                      "maximum context", "context_length_exceeded", "too many tokens",
+                                      "prompt is too long", "contextwindowexceeded"))
+
+    @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
         msg = f"{type(exc).__name__}: {exc}".lower()
         return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
@@ -365,6 +372,10 @@ class CoreAgent:
                 if tool_schemas:
                     kwargs["tools"] = tool_schemas
                     kwargs["tool_choice"] = "auto"
+                if getattr(self.config, "reasoning_effort", None):
+                    # extra_body goes to OpenAI-compatible servers as-is (litellm drops an unknown-model
+                    # reasoning_effort param because drop_params is on).
+                    kwargs["extra_body"] = {"reasoning_effort": self.config.reasoning_effort}
                 return self._completion_fn(**kwargs)
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -465,6 +476,8 @@ class CoreAgent:
         on_event: Callable[[AgentEvent], None] | None,
     ) -> str:
         tool_schemas = self.tools.get_openai_schemas(read_only=self.plan_mode)
+        self.context_manager.set_tools(tool_schemas)
+        overflow_retries = 0
         turn_step = 0
         recent_signatures: list[str] = []
 
@@ -500,6 +513,7 @@ class CoreAgent:
                 self._emit(on_event, SystemNotice(note, level="warning"))
 
             ctx_tokens = self.context_manager.estimate(self.messages)
+            base_est = self.context_manager.base_estimate(self.messages)
             self._emit(
                 on_event,
                 StepStarted(step=turn_step, max_steps=self.config.max_steps, context_tokens=ctx_tokens),
@@ -509,6 +523,19 @@ class CoreAgent:
             try:
                 response = self._call_llm_with_retry(tool_schemas, on_event)
             except Exception as exc:  # noqa: BLE001
+                if self._is_context_overflow(exc) and overflow_retries < 3 and not self._stop_event.is_set():
+                    # The request was larger than the model's window (our estimate was too low). Shrink the history
+                    # (old file contents, long outputs, then fewer whole messages) and send it again instead of dying.
+                    overflow_retries += 1
+                    self.context_manager.max_context_tokens = max(
+                        2000, int(self.context_manager.max_context_tokens * 0.8))
+                    note = self.compact_context(aggressive=overflow_retries >= 2)
+                    self._emit(on_event, SystemNotice(
+                        f"The request was larger than the model's context window. {note} "
+                        f"Retrying ({overflow_retries}/3).", level="warning"))
+                    self.step_count -= 1
+                    turn_step -= 1
+                    continue
                 cp_note = ""
                 if self.config.auto_checkpoint:
                     cp_id = self.save_checkpoint(label=f"auto-error-step-{self.step_count}")
@@ -524,6 +551,7 @@ class CoreAgent:
             llm_duration = time.perf_counter() - t0
 
             prompt_toks, completion_toks, total_toks, cost_usd = self._extract_usage(response)
+            self.context_manager.calibrate(base_est, prompt_toks)
             self.usage.record_llm_call(
                 step=self.step_count,
                 model=self.config.model,
@@ -778,14 +806,15 @@ class CoreAgent:
         )
         return (getattr(resp.choices[0].message, "content", None) or "").strip()
 
-    def compact_context(self) -> str:
-        use_llm = self._custom_completion_fn is None
+    def compact_context(self, aggressive: bool = False) -> str:
+        use_llm = self._custom_completion_fn is None and not aggressive   # a failing/full model is not asked to summarize
         extract_fn = self._llm_extract_knowledge if use_llm else None
         summary_fn = self._llm_summarize_narrative if use_llm else None
         self.messages, note = self.context_manager.compact(
             self.messages,
             extract_fn=extract_fn,
             summary_fn=summary_fn,
+            aggressive=aggressive,
         )
         self.save_session()
         return note

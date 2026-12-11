@@ -301,7 +301,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     app = KiwiTUI(agent, resumed=resumed)
-    app.run()
+    # Mouse capture is ON by default (wheel scrolls the chat; hold Shift to select text with the terminal).
+    # KIWI_NO_MOUSE=1 turns it off so plain drag-select works, but then the wheel does not scroll.
+    app.run(mouse=not os.environ.get("KIWI_NO_MOUSE"))
 
 
 if __name__ == "__main__":
