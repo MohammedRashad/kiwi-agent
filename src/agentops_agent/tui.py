@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import re
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
 
+from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
@@ -59,6 +65,7 @@ SLASH_COMMANDS: list[tuple[str, str, str, bool]] = [
     ("/audit", "/audit [port]", "Launch cross-session Audit Log Web UI", False),
     ("/docker", "/docker [on|off|image]", "Toggle Alpine Linux Docker sandboxing", False),
     ("/stop", "/stop", "Stop the current run (Ctrl+X)", False),
+    ("/queue", "/queue [run|clear]", "Show, send or clear messages queued while the agent works", True),
     ("/continue", "/continue", "Continue an interrupted or errored turn", False),
     ("/resume", "/resume [session_id]", "Resume latest or specified session", False),
     ("/sessions", "/sessions", "List saved sessions", False),
@@ -69,6 +76,7 @@ SLASH_COMMANDS: list[tuple[str, str, str, bool]] = [
     ("/restore", "/restore <id>", "Restore a saved checkpoint", True),
     ("/memory", "/memory [query]", "Inspect persistent memories", False),
     ("/compact", "/compact", "Compact conversation context", False),
+    ("/copy", "/copy [all]", "Copy the last answer (or the whole chat) to the clipboard (Ctrl+Y)", True),
     ("/model", "/model <name>", "Switch LiteLLM model", True),
     ("/clear", "/clear", "Start a fresh session", False),
     ("/quit", "/quit", "Exit Kiwi", False),
@@ -77,6 +85,100 @@ SLASH_COMMANDS: list[tuple[str, str, str, bool]] = [
 HELP_TEXT = "Available slash commands:\n" + "\n".join(
     f"  {usage:<22} {desc}" for _, usage, desc, _ in SLASH_COMMANDS
 )
+
+
+class CopyLog(RichLog):
+    """The chat log, plus a plain-text copy of everything written to it, so /copy and Ctrl+Y can put the
+    conversation on the clipboard (the log widget itself has no text selection)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.plain_blocks: list[str] = []
+
+    def write(self, content, *args, **kwargs):  # noqa: ANN001
+        try:
+            buf = io.StringIO()
+            Console(file=buf, width=110, color_system=None, force_terminal=False, legacy_windows=False).print(
+                Text.from_markup(content) if isinstance(content, str) else content)
+            self.plain_blocks.append(buf.getvalue().rstrip())
+        except Exception:  # noqa: BLE001 - copying must never break the chat
+            pass
+        return super().write(content, *args, **kwargs)
+
+    def clear(self):
+        self.plain_blocks.clear()
+        return super().clear()
+
+    def plain_text(self) -> str:
+        return "\n".join(b for b in self.plain_blocks if b is not None).strip()
+
+
+def read_system_clipboard() -> str:
+    """Read the real clipboard (Windows: PowerShell Get-Clipboard). Empty string when unavailable."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+            capture_output=True, timeout=15)
+        return r.stdout.decode("utf-8", "replace").rstrip("\r\n")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def copy_to_system_clipboard(text: str) -> bool:
+    """Put text on the real clipboard. Windows: PowerShell Set-Clipboard (UTF-8 safe). Elsewhere the caller also
+    sends it through the terminal (OSC 52)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t"],
+            input=text.encode("utf-8"), timeout=15, check=True, capture_output=True)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_PASTE_TOKEN = re.compile(r"\[Pasted text #(\d+): \d+ lines?\]")
+
+
+class PasteInput(Input):
+    """Prompt line that accepts a multi-line paste. A plain Input keeps only the first line of pasted text; here the
+    whole text is stored and shown as a short token ([Pasted text #1: 12 lines]) that is expanded on Enter."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.pastes: dict[int, str] = {}
+
+    BINDINGS = [Binding("ctrl+v", "paste_clipboard", "Paste", show=False, priority=True)]
+
+    def action_paste_clipboard(self) -> None:
+        """Ctrl+V: read the system clipboard directly, so paste works even if the terminal does not forward it."""
+        text = read_system_clipboard()
+        if text:
+            self.on_paste(events.Paste(text))
+
+    def on_paste(self, event: events.Paste) -> None:
+        text = event.text.replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in text.strip("\n"):
+            self.insert_text_at_cursor(text.strip("\n"))
+            event.prevent_default()
+            event.stop()
+            return
+        n = len(self.pastes) + 1
+        self.pastes[n] = text.strip("\n")
+        lines = self.pastes[n].count("\n") + 1
+        self.insert_text_at_cursor(f"[Pasted text #{n}: {lines} lines]")
+        event.prevent_default()
+        event.stop()
+
+    def expand(self, value: str) -> str:
+        out = _PASTE_TOKEN.sub(lambda m: self.pastes.get(int(m.group(1)), m.group(0)), value)
+        self.pastes.clear()
+        return out
 
 
 class SlashCommandSuggester(Suggester):
@@ -290,6 +392,21 @@ class AgentOpsTUI(App[None]):
         text-style: bold;
     }
 
+    #queue-panel {
+        display: none;
+        height: auto;
+        max-height: 8;
+        margin: 0 1;
+        padding: 0 2;
+        background: #11161c;
+        border-left: thick #facc15;
+        color: #c9d1d9;
+    }
+
+    #queue-panel.visible {
+        display: block;
+    }
+
     #slash-menu {
         display: none;
         height: auto;
@@ -327,6 +444,9 @@ class AgentOpsTUI(App[None]):
         Binding("ctrl+x", "stop_run", "Stop Run"),
         Binding("ctrl+k", "quick_checkpoint", "Checkpoint"),
         Binding("ctrl+l", "clear_view", "Clear Log"),
+        Binding("ctrl+y", "copy_answer", "Copy answer"),
+        Binding("pageup", "scroll_chat('up')", "Scroll up", show=False, priority=True),
+        Binding("pagedown", "scroll_chat('down')", "Scroll down", show=False, priority=True),
     ]
 
     def __init__(self, agent: CoreAgent, *, resumed: bool = False) -> None:
@@ -334,6 +454,11 @@ class AgentOpsTUI(App[None]):
         self.agent = agent
         self._resumed_on_start = resumed
         self._busy = False
+        self._queue: list[str] = []
+        self._queue_paused = False
+        self._turn_failed = False
+        self._stop_requested = False
+        self._last_answer = ""
         self._spinner_idx = 0
         self._step_items: list[_StepTrackerItem] = []
         self._ac_matches: list[tuple[str, str, str, bool]] = []
@@ -349,12 +474,13 @@ class AgentOpsTUI(App[None]):
 
         with Vertical(id="chat-container"):
             yield Static(" CONVERSATION • STEPS & TOOL CALLS ", classes="panel-title")
-            yield RichLog(id="chat-log", highlight=True, markup=True, wrap=True)
+            yield CopyLog(id="chat-log", highlight=True, markup=True, wrap=True)
             yield Static("", id="step-status-body")
 
         yield Static(self._format_stats_line(), id="stats-bar")
+        yield Static("", id="queue-panel")
         yield Static("", id="slash-menu")
-        yield Input(
+        yield PasteInput(
             placeholder=self.agent.profile.placeholder,
             suggester=SlashCommandSuggester(self.agent),
             id="prompt-input",
@@ -533,14 +659,35 @@ class AgentOpsTUI(App[None]):
                 chat.write("")
                 done.set()
 
-            self.push_screen(ApprovalModal(request), _on_dismiss)
+            modal = ApprovalModal(request)
+            result_box["modal"] = modal
+            self.push_screen(modal, _on_dismiss)
 
         self.call_from_thread(_open_modal)
-        done.wait()
+        # Nobody at the keyboard must not freeze the run for hours: after KIWI_APPROVAL_TIMEOUT seconds (default 300)
+        # the request is denied, the agent is told, and it can pick another way.
+        try:
+            wait_s = float(os.environ.get("KIWI_APPROVAL_TIMEOUT", "300"))
+        except ValueError:
+            wait_s = 300.0
+        if not done.wait(timeout=wait_s if wait_s > 0 else None):
+            def _expire() -> None:
+                modal = result_box.get("modal")
+                if modal is not None:
+                    try:
+                        modal.dismiss(False)
+                    except Exception:  # noqa: BLE001
+                        done.set()
+                self._write_notice(f"No answer to the approval request within {int(wait_s)} s: denied.", "#facc15")
+
+            self.call_from_thread(_expire)
+            done.wait(timeout=5)
+            return False
         return result_box["approved"]
 
     def action_stop_run(self) -> None:
         if self._busy:
+            self._stop_requested = True
             self.agent.request_stop()
             self._write_notice("Stop requested — saving recovery checkpoint and pausing...", "#facc15")
         else:
@@ -549,6 +696,29 @@ class AgentOpsTUI(App[None]):
     def action_quick_checkpoint(self) -> None:
         cp_id = self.agent.save_checkpoint(label="hotkey-checkpoint")
         self._write_notice(f"Checkpoint saved: {cp_id}")
+
+    def _copy_text(self, text: str, what: str) -> None:
+        if not text.strip():
+            self._write_notice("Nothing to copy yet.", "#facc15")
+            return
+        ok = copy_to_system_clipboard(text)
+        try:
+            self.copy_to_clipboard(text)          # also through the terminal (OSC 52), helps over SSH
+        except Exception:  # noqa: BLE001
+            pass
+        self._write_notice(f"Copied {what} ({len(text):,} characters) to the clipboard." if ok or sys.platform != "win32"
+                           else f"Sent {what} to the terminal clipboard only (Windows clipboard unavailable).")
+
+    def action_copy_answer(self) -> None:
+        self._copy_text(self._last_answer, "the last answer")
+
+    def action_scroll_chat(self, direction: str) -> None:
+        """PageUp / PageDown scroll the chat from the prompt line (works without the mouse)."""
+        log = self.query_one("#chat-log", CopyLog)
+        if direction == "up":
+            log.scroll_page_up(animate=False)
+        else:
+            log.scroll_page_down(animate=False)
 
     def action_clear_view(self) -> None:
         self.query_one("#chat-log", RichLog).clear()
@@ -638,6 +808,8 @@ class AgentOpsTUI(App[None]):
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         self._hide_slash_menu()
         prompt = event.value.strip()
+        if isinstance(event.input, PasteInput):
+            prompt = event.input.expand(prompt).strip()
         event.input.value = ""
         if not prompt:
             return
@@ -646,8 +818,18 @@ class AgentOpsTUI(App[None]):
             self.action_stop_run()
             return
 
+        if prompt.lower().startswith("/queue"):
+            self._handle_queue_command(prompt)
+            return
+
         if self._busy:
-            self._write_notice("Agent is currently working. Press Ctrl+X or type /stop to interrupt.", "#facc15")
+            if prompt.startswith("/"):
+                self._write_notice("A run is active. Commands wait for it: press Ctrl+X or type /stop to interrupt.",
+                                   "#facc15")
+                return
+            # A normal message while the agent works is kept, shown under the chat, and sent when the run ends.
+            self._queue.append(prompt)
+            self._render_queue()
             return
 
         if prompt.startswith("/"):
@@ -655,6 +837,9 @@ class AgentOpsTUI(App[None]):
             self._refresh_stats()
             return
 
+        self._start_user_turn(prompt)
+
+    def _start_user_turn(self, prompt: str) -> None:
         chat = self.query_one("#chat-log", RichLog)
         chat.write(
             Panel(
@@ -667,9 +852,74 @@ class AgentOpsTUI(App[None]):
         chat.write("")
         self._step_items.clear()
         self._busy = True
+        self._turn_failed = False
+        self._stop_requested = False
         self._refresh_stats()
         self._render_step_sidebar()
+        self._render_queue()
         self._run_agent_turn(prompt)
+
+    # ------------------------------------------------------------------
+    # Message queue (messages typed while the agent is working)
+    # ------------------------------------------------------------------
+
+    def _render_queue(self) -> None:
+        panel = self.query_one("#queue-panel", Static)
+        if not self._queue:
+            panel.remove_class("visible")
+            panel.update("")
+            return
+        paused = bool(self._queue_paused)
+        head = (f"[bold #facc15]⏸ {len(self._queue)} queued — paused[/] [#8b949e](/queue run to send · /queue clear)[/]"
+                if paused else
+                f"[bold #facc15]⏳ {len(self._queue)} queued[/] [#8b949e](sent one after the other when the run "
+                "ends · Ctrl+X stops · /queue clear)[/]")
+        lines = [head]
+        for i, text in enumerate(self._queue[:4], 1):
+            one = " ".join(text.split())
+            one = one if len(one) <= 110 else one[:107] + "..."
+            lines.append(f"  [#8b949e]{i}.[/] [#c9d1d9]{escape(one)}[/]")
+        if len(self._queue) > 4:
+            lines.append(f"  [#8b949e]... +{len(self._queue) - 4} more[/]")
+        panel.update("\n".join(lines))
+        panel.add_class("visible")
+
+    def _handle_queue_command(self, raw: str) -> None:
+        arg = raw[len("/queue"):].strip().lower()
+        if arg == "clear":
+            n = len(self._queue)
+            self._queue.clear()
+            self._queue_paused = False
+            self._render_queue()
+            self._write_notice(f"Cleared {n} queued message(s).")
+        elif arg == "run":
+            self._queue_paused = False
+            self._render_queue()
+            if not self._busy:
+                self._send_next_queued()
+        else:
+            self._write_notice(f"{len(self._queue)} message(s) queued." + (" Paused." if self._queue_paused else "")
+                               + " Use /queue clear or /queue run.")
+
+    def _send_next_queued(self) -> None:
+        if self._busy or not self._queue:
+            return
+        prompt = self._queue.pop(0)
+        self._start_user_turn(prompt)
+
+    def _after_turn_queue(self) -> None:
+        """Called when a run ends: send the next queued message, unless the run was stopped or failed."""
+        if not self._queue:
+            return
+        if self._stop_requested or self._turn_failed:
+            self._queue_paused = True
+            self._render_queue()
+            self._write_notice(
+                f"{len(self._queue)} message(s) kept in the queue. Type /queue run to send them, /queue clear to drop them.",
+                "#facc15")
+            return
+        self._queue_paused = False
+        self._send_next_queued()
 
     @work(thread=True)
     def _run_agent_turn(self, prompt: str) -> None:
@@ -729,10 +979,13 @@ class AgentOpsTUI(App[None]):
         self._busy = False
         self._refresh_stats()
         self._render_step_sidebar()
+        self._after_turn_queue()
 
     def _handle_event(self, event: AgentEvent) -> None:
         chat = self.query_one("#chat-log", RichLog)
         now = time.monotonic()
+        if isinstance(event, AgentError):
+            self._turn_failed = True
 
         if isinstance(event, StepStarted):
             # Mark previous step done
@@ -822,6 +1075,7 @@ class AgentOpsTUI(App[None]):
 
         elif isinstance(event, AssistantMessage):
             if event.is_final:
+                self._last_answer = event.content
                 if self._step_items:
                     self._step_items[-1].status = "done"
                     self._step_items[-1].detail = "Done"
@@ -1177,6 +1431,13 @@ class AgentOpsTUI(App[None]):
             lines = [f"- [{m['key']}] ({m['tags'] or 'general'}): {m['content']}" for m in items]
             chat.write(Panel(escape("\n".join(lines)), title="[bold #4ade80]PERSISTENT MEMORY[/]", border_style="#2ea043", padding=(1, 2)))
             chat.write("")
+            return
+
+        if cmd == "/copy":
+            if arg.strip().lower() == "all":
+                self._copy_text(self.query_one("#chat-log", CopyLog).plain_text(), "the whole chat")
+            else:
+                self._copy_text(self._last_answer, "the last answer")
             return
 
         if cmd == "/compact":

@@ -23,6 +23,11 @@ class AgentConfig(BaseModel):
     search_model: str = Field(
         default_factory=lambda: os.getenv("KIWI_SEARCH_MODEL", "gemini/gemini-2.5-flash")
     )
+    # Reasoning effort sent to the model (none/minimal/low/medium/high/xhigh/max or 0-0.99). None = do not send, so the
+    # server's own default applies. Set with KIWI_REASONING_EFFORT, e.g. for a local Inkling-2-Mini served by Strata.
+    reasoning_effort: str | None = Field(
+        default_factory=lambda: os.getenv("KIWI_REASONING_EFFORT") or None
+    )
     enable_safety_classifier: bool = True
     plan_mode: bool = False
     docker_sandbox: bool = False

@@ -44,7 +44,16 @@ Engineering Guidelines:
 6. For focused research, code reviews, or isolated subtasks, you may use `delegate_subagent` with a clear role and prompt.
 7. Use `web_search` (Gemini internet search), `browser_use`, `computer_use`, `load_skill`, or `mcp_call` when the task calls for them.
 8. Format responses cleanly with Markdown (headings, bullet lists, fenced code blocks).
+9. Explore with `list_files`, `search_code` and `read_file`, not with shell commands. Do not read a file again that you already read in this session: your notes and earlier messages list what exists and what you wrote. Keep a short checklist of what is done and what is left, and work through it one item at a time.
 """
+
+import sys as _sys
+
+if _sys.platform == "win32":
+    CODING_SYSTEM_PROMPT += (
+        "\nHost: Windows. `run_command` runs in cmd.exe: there is no `ls`, `find`, `grep`, `cat`, `head` or `2>/dev/null`. "
+        "Use `dir`, `type`, `findstr`, or better the file tools. Never start a server or a watcher in the foreground.\n"
+    )
 
 CODING_PLAN_PROMPT = """PLAN MODE IS ACTIVE (READ-ONLY):
 - You MUST NOT modify files or execute shell commands right now.
@@ -102,6 +111,7 @@ def _make_legacy_tool_adapter(agent: CoreAgent, tool_names: tuple[str, ...]) -> 
                 # Keep dynamic runtime references in sync (docker toggle, approval callback)
                 backing.approval_callback = agent.approval_callback
                 backing.docker_sandbox = agent.docker_sandbox
+                backing.cancel_check = agent._stop_event.is_set
                 res = backing.execute(tool_name, kwargs)
                 return ToolResult(
                     ok=res.ok,

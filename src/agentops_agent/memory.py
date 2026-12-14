@@ -53,12 +53,70 @@ class ContextManager:
         self.max_context_tokens = max_context_tokens
         self.keep_recent = keep_recent
         self.keep_initial = keep_initial
+        # Token estimates are chars/4, which is far too optimistic for code and JSON-escaped text, and the tool
+        # definitions sent with every request are not part of `messages` at all. So the estimate is scaled by a
+        # factor learned from the server's own prompt_tokens (calibrate()), and the tool schemas are added.
+        self.calibration = 1.35          # conservative until the first real usage number arrives
+        self.tools_chars = 0
+
+    def set_tools(self, tool_schemas: list[dict[str, Any]] | None) -> None:
+        """Remember how large the tool definitions are (they are sent with every request)."""
+        self.tools_chars = len(json.dumps(tool_schemas or []))
+
+    def base_estimate(self, messages: list[dict[str, Any]]) -> int:
+        """Uncalibrated estimate: messages plus tool definitions, 4 characters per token."""
+        return estimate_tokens(messages) + self.tools_chars // 4
 
     def estimate(self, messages: list[dict[str, Any]]) -> int:
-        return estimate_tokens(messages)
+        return int(self.base_estimate(messages) * self.calibration)
+
+    def calibrate(self, base_estimate: int, actual_prompt_tokens: int) -> None:
+        """Learn the real tokens-per-estimate ratio from the server's usage (smoothed, kept in 0.8 .. 3.5)."""
+        if base_estimate <= 0 or actual_prompt_tokens <= 0:
+            return
+        ratio = max(0.8, min(3.5, actual_prompt_tokens / base_estimate))
+        self.calibration = 0.5 * self.calibration + 0.5 * ratio
 
     def needs_compaction(self, messages: list[dict[str, Any]]) -> bool:
-        return self.estimate(messages) > int(self.max_context_tokens * 0.8)
+        return self.estimate(messages) > int(self.max_context_tokens * 0.75)
+
+    @staticmethod
+    def shrink_bulky(messages: list[dict[str, Any]], keep_last: int = 2, arg_limit: int = 500,
+                     out_limit: int = 1500) -> list[dict[str, Any]]:
+        """Lossless-enough shrink of old bulky payloads: the content a write_file/edit_file call carried (it is on
+        disk already) and long tool outputs are replaced by a short marker; the newest `keep_last` messages stay
+        whole. Returns new message dicts, the input list is not changed."""
+        out: list[dict[str, Any]] = []
+        cut = max(0, len(messages) - keep_last)
+        for i, m in enumerate(messages):
+            if i >= cut or m.get("role") == "system":
+                out.append(m)
+                continue
+            m2 = dict(m)
+            if m2.get("tool_calls"):
+                calls = []
+                for tc in m2["tool_calls"]:
+                    tc = dict(tc) if isinstance(tc, dict) else tc
+                    fn = dict(tc.get("function", {})) if isinstance(tc, dict) else None
+                    if fn is not None and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > arg_limit:
+                        try:
+                            args = json.loads(fn["arguments"])
+                            for k, v in list(args.items()):
+                                if isinstance(v, str) and len(v) > arg_limit:
+                                    args[k] = f"[{len(v)} characters omitted; already applied]"
+                            fn["arguments"] = json.dumps(args, ensure_ascii=False)
+                        except (ValueError, TypeError, AttributeError):
+                            fn["arguments"] = fn["arguments"][:arg_limit] + f"...[{len(fn['arguments'])} chars cut]"
+                        tc["function"] = fn
+                    calls.append(tc)
+                m2["tool_calls"] = calls
+            content = m2.get("content")
+            if m2.get("role") == "tool" and isinstance(content, str) and len(content) > out_limit:
+                half = out_limit // 2
+                omitted = len(content) - out_limit
+                m2["content"] = content[:half] + "\n...[" + str(omitted) + " characters omitted]...\n" + content[-half:]
+            out.append(m2)
+        return out
 
     def extract_verbatim_knowledge(
         self,
@@ -128,44 +186,96 @@ class ContextManager:
                     errors_and_blockers.append(f"{tname}: {first_line}")
                 raw_context_lines.append(f"TOOL({tname}): {first_line}")
 
-        sections: list[str] = []
-        if prior_blocks:
-            sections.append("## Prior Extracted Knowledge\n" + "\n\n".join(dict.fromkeys(prior_blocks)))
-        if user_requirements:
-            uniq_reqs = list(dict.fromkeys(user_requirements))
-            sections.append("## Exact User Requirements\n" + "\n".join(f"- {r}" for r in uniq_reqs))
-        if files_modified:
-            uniq_mod = list(dict.fromkeys(files_modified))
-            sections.append("## Files Created / Modified\n" + "\n".join(f"- {f}" for f in uniq_mod))
-        if files_inspected:
-            uniq_insp = list(dict.fromkeys(files_inspected))
-            sections.append("## Files Inspected\n" + "\n".join(f"- {f}" for f in uniq_insp))
-        if commands_and_checks:
-            uniq_cmds = list(dict.fromkeys(commands_and_checks))
-            sections.append("## Commands & Verification\n" + "\n".join(f"- {c}" for c in uniq_cmds))
-        if errors_and_blockers:
-            uniq_errs = list(dict.fromkeys(errors_and_blockers))
-            sections.append("## Observed Errors / Failures\n" + "\n".join(f"- {e}" for e in uniq_errs))
-        if saved_memories:
-            uniq_mem = list(dict.fromkeys(saved_memories))
-            sections.append("## Recorded Decisions & Facts\n" + "\n".join(f"- {m}" for m in uniq_mem))
+        # The block is MERGED by section, not nested: earlier blocks are parsed back into their sections, lines are
+        # de-duplicated, every line is cut to 300 characters, and the whole block is kept inside a budget tied to the
+        # context window (otherwise every compaction made it bigger until it alone filled a small window).
+        order = ["Exact User Requirements", "Files Created / Modified", "Files Inspected", "Commands & Verification",
+                 "Observed Errors / Failures", "Recorded Decisions & Facts", "Additional Extracted Facts (Verbatim)"]
+        merged: dict[str, list[str]] = {name: [] for name in order}
 
-        # Optional LLM lossless fact extractor (verbatim bullets, no summarization)
+        def _add(section: str, line: str) -> None:
+            line = " ".join(line.split()) if len(line) > 300 else line.rstrip()
+            line = line[:300]
+            if line.strip() and line not in merged.setdefault(section, []):
+                merged[section].append(line)
+
+        for body in prior_blocks:
+            current = order[0]
+            for ln in body.splitlines():
+                if ln.startswith("## "):
+                    title = ln[3:].strip()
+                    if title != "Prior Extracted Knowledge":
+                        current = title
+                    continue
+                _add(current, ln.lstrip("- ").strip() if ln.startswith("- ") else ln)
+        for section, items in (
+            ("Exact User Requirements", user_requirements),
+            ("Files Created / Modified", files_modified),
+            ("Files Inspected", files_inspected),
+            ("Commands & Verification", commands_and_checks),
+            ("Observed Errors / Failures", errors_and_blockers),
+            ("Recorded Decisions & Facts", saved_memories),
+        ):
+            for it in items:
+                _add(section, it)
+
+        # Optional LLM lossless fact extractor: its newest answer replaces the older one (not appended again)
         if extract_fn is not None and raw_context_lines:
             try:
                 llm_facts = extract_fn("\n".join(raw_context_lines)).strip()
                 if llm_facts:
-                    sections.append("## Additional Extracted Facts (Verbatim)\n" + llm_facts)
+                    merged["Additional Extracted Facts (Verbatim)"] = []
+                    for ln in llm_facts.splitlines():
+                        _add("Additional Extracted Facts (Verbatim)", ln)
             except Exception:  # noqa: BLE001
                 pass
 
+        # Budget: about 15 % of the window in characters (4 chars per token), at least 3000 characters
+        budget = max(3000, int(self.max_context_tokens * 4 * 0.15))
+
+        def _size() -> int:
+            return sum(len(x) + 3 for lines in merged.values() for x in lines) + 40 * len(merged)
+
+        while _size() > budget:
+            biggest = max(merged, key=lambda k: sum(len(x) for x in merged[k]))
+            if not merged[biggest]:
+                break
+            merged[biggest].pop(0)               # drop the OLDEST line of the largest section
+
+        sections: list[str] = []
+        for name in list(order) + [k for k in merged if k not in order]:
+            lines = merged.get(name) or []
+            if lines:
+                sections.append(f"## {name}\n" + "\n".join(f"- {x}" for x in lines))
         return "\n\n".join(sections).strip()
+
+    def repack_system_blocks(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Re-merge the extracted-knowledge block(s) inside the size budget and cap the narrative summary. Sessions saved
+        by older versions can hold a block that alone fills a small context window."""
+        knowledge = [m for m in messages if m.get("role") == "system"
+                     and str(m.get("content") or "").startswith(EXTRACTED_KNOWLEDGE_HEADER)]
+        out: list[dict[str, Any]] = []
+        done = False
+        cap = max(2000, int(self.max_context_tokens * 4 * 0.08))
+        for m in messages:
+            content = str(m.get("content") or "")
+            if m.get("role") == "system" and content.startswith(EXTRACTED_KNOWLEDGE_HEADER):
+                if not done:
+                    body = self.extract_verbatim_knowledge(knowledge)
+                    out.append({"role": "system", "content": EXTRACTED_KNOWLEDGE_HEADER + "\n" + body})
+                    done = True
+                continue
+            if m.get("role") == "system" and content.startswith(NARRATIVE_SUMMARY_HEADER) and len(content) > cap:
+                m = {**m, "content": content[:cap] + "\n...[older summary cut]"}
+            out.append(m)
+        return out
 
     def compact(
         self,
         messages: list[dict[str, Any]],
         summary_fn: Callable[[str], str] | None = None,
         extract_fn: Callable[[str], str] | None = None,
+        aggressive: bool = False,
     ) -> tuple[list[dict[str, Any]], str]:
         """Middle-out two-pass compaction:
         1. Keep primary system prompt verbatim.
@@ -174,6 +284,12 @@ class ContextManager:
         4. Extract all relevant knowledge from the full context without summarization.
         5. Summarize only the middle turns between head and tail.
         """
+        # 0. Shrink old bulky payloads first (file contents already on disk, long tool outputs). On a small
+        #    context window this alone often frees enough; `aggressive` also keeps fewer messages whole.
+        before_shrink = self.estimate(messages)
+        messages = self.shrink_bulky(messages, keep_last=2 if aggressive else 4)
+        keep_initial, keep_recent = (2, 4) if aggressive else (self.keep_initial, self.keep_recent)
+
         # 1. Preserve primary system prompt verbatim
         system_msgs = [m for m in messages[:1] if m.get("role") == "system"]
         raw_body = messages[len(system_msgs) :]
@@ -192,21 +308,23 @@ class ContextManager:
                 continue
             convo.append(m)
 
-        if len(convo) <= self.keep_initial + self.keep_recent:
-            return messages, "Context is already compact (preserving oldest and recent messages)."
+        if len(convo) <= keep_initial + keep_recent:
+            messages = self.repack_system_blocks(messages)
+            return messages, (f"Shrank old file contents and long outputs (~{before_shrink:,} -> ~{self.estimate(messages):,} tokens).")
 
         # 2. Compute safe head boundary (never split an assistant tool_calls from its tool results)
-        head_end = min(self.keep_initial, len(convo))
+        head_end = min(keep_initial, len(convo))
         while head_end < len(convo) and convo[head_end].get("role") == "tool":
             head_end += 1
 
         # 3. Compute safe tail boundary (never orphan a leading 'tool' message)
-        tail_start = max(head_end, len(convo) - self.keep_recent)
+        tail_start = max(head_end, len(convo) - keep_recent)
         while tail_start < len(convo) and convo[tail_start].get("role") == "tool":
             tail_start += 1
 
         if tail_start - head_end <= 1:
-            return messages, "Not enough middle turns to compact while preserving oldest and recent messages."
+            messages = self.repack_system_blocks(messages)
+            return messages, (f"Shrank old file contents and long outputs (~{before_shrink:,} -> ~{self.estimate(messages):,} tokens).")
 
         head = convo[:head_end]
         middle = convo[head_end:tail_start]
@@ -239,6 +357,7 @@ class ContextManager:
         else:
             summary_text = self._fallback_summary(transcript_lines)
 
+        summary_text = summary_text[: max(2000, int(self.max_context_tokens * 4 * 0.08))]
         new_messages: list[dict[str, Any]] = [*system_msgs, *head]
         if extracted_knowledge:
             new_messages.append(
@@ -256,7 +375,7 @@ class ContextManager:
             )
         new_messages.extend(recent)
 
-        before = self.estimate(messages)
+        before = before_shrink
         after = self.estimate(new_messages)
         return (
             new_messages,

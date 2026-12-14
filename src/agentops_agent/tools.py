@@ -25,6 +25,60 @@ from .guardrails import ApprovalRequest, CommandGuardrails
 from .sandbox import SandboxViolationError, WorkspaceSandbox
 
 
+def kill_process_tree(proc: "subprocess.Popen") -> None:
+    """Kill a command AND everything it started (dev servers, watchers). subprocess's own kill() only ends the
+    shell, and a surviving child keeps the output pipes open so the caller waits forever."""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+        else:
+            import signal
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run_bounded(command: str, *, cwd: str, env: dict | None, timeout: float,
+                cancel_check: Callable[[], bool] | None = None) -> tuple[int | None, str, str, str]:
+    """Run a shell command with a hard wall-clock limit. Returns (returncode, stdout, stderr, status) where status is
+    "done", "timeout" or "cancelled". No stdin (an interactive prompt cannot hang it), own process group, whole tree
+    killed on timeout or cancel, partial output kept."""
+    import tempfile
+    kw: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    # output goes to temp files, not pipes: a child that outlives the shell cannot block us on a pipe
+    with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=fo, stderr=fe, **kw)
+        deadline = time.monotonic() + timeout
+        status = "done"
+        while proc.poll() is None:
+            if cancel_check is not None and cancel_check():
+                status = "cancelled"
+                break
+            if time.monotonic() >= deadline:
+                status = "timeout"
+                break
+            time.sleep(0.2)
+        if status != "done":
+            kill_process_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+        fo.seek(0); fe.seek(0)
+        out = fo.read().decode("utf-8", "replace")
+        err = fe.read().decode("utf-8", "replace")
+        return proc.returncode, out, err, status
+
+
 @dataclass
 class ToolResult:
     """Standardized result returned by every agent tool."""
@@ -669,15 +723,23 @@ class ToolRegistry:
                 used_docker = True
                 proc = self.docker_sandbox.run(command, timeout=effective_timeout)
             else:
-                proc = subprocess.run(
-                    command,
-                    shell=True,
-                    cwd=str(self.sandbox.root),
-                    env=self.guardrails.build_safe_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=effective_timeout,
-                )
+                rc, so, se, status = run_bounded(
+                    command, cwd=str(self.sandbox.root), env=self.guardrails.build_safe_env(),
+                    timeout=effective_timeout, cancel_check=getattr(self, "cancel_check", None))
+                if status != "done":
+                    partial = (f"STDOUT:\n{so}" if so else "") + (f"\nSTDERR:\n{se}" if se else "")
+                    why = ("Stopped by the user" if status == "cancelled"
+                           else f"Command killed after {effective_timeout}s (it did not finish)")
+                    return ToolResult(
+                        ok=False,
+                        output=(f"{why}: {command}\n"
+                                "The command and everything it started were ended. Do not start servers or watchers "
+                                "in the foreground (http.server, npm start, dev servers): a static site needs no "
+                                "server, open the file directly, or check it with a short command that exits." + "\n"
+                                + _truncate(partial, self.max_command_output_chars)),
+                        metadata={"timeout": effective_timeout, "status": status, "docker": used_docker},
+                    )
+                proc = subprocess.CompletedProcess(command, rc, so, se)
         except subprocess.TimeoutExpired:
             return ToolResult(
                 ok=False,
